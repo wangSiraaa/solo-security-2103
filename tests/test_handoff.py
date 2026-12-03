@@ -105,6 +105,123 @@ class InvariantTests(unittest.TestCase):
         self.assertEqual("formal", result["decision"])
 
 
+class BillingTests(unittest.TestCase):
+    """Counter billing (single contract) layered on the provenance ledger."""
+
+    def setUp(self):
+        self.state = new_state()
+        seed_demo(self.state)
+        for spec in (
+            {"op": "billing_account_open", "id": "ACCT-A", "balance": 500},
+            {"op": "billing_account_open", "id": "ACCT-B", "balance": 500},
+            {"op": "billing_quote_issue", "id": "QTE-A", "account": "ACCT-A", "unit_price": 100},
+            {"op": "billing_quote_issue", "id": "QTE-B", "account": "ACCT-B", "unit_price": 100,
+             "payer_authorized": False},
+        ):
+            handle(self.state, spec)
+
+    def _read(self, value, order="WO-V", fixture="F1"):
+        return handle(self.state, {"op": "input", "interface": "J2", "capability": "read_sample",
+                                   "value": value, "order": order, "fixture": fixture})
+
+    def test_same_displayed_number_counts_per_genuine_operation(self):
+        self._read("SAME-001", order="WO-V")
+        handle(self.state, {"op": "pattern_unload", "fixture": "F1"})
+        handle(self.state, {"op": "fixture_load", "fixture": "F1", "pattern": "P-RELOAD", "locked": True})
+        handle(self.state, {"op": "witness", "interface": "J2", "capability": "read_sample"})
+        self._read("SAME-001", order="WO-R")
+        wo_v = handle(self.state, {"op": "metering_basis", "order": "WO-V"})["metering"]
+        wo_r = handle(self.state, {"op": "metering_basis", "order": "WO-R"})["metering"]
+        self.assertEqual(1, wo_v["completed_quantity"])
+        self.assertEqual(1, wo_r["completed_quantity"])
+        # same displayed value, but each order has its own chargeable operation
+        self.assertEqual(1, wo_v["same_value_groups"][0]["chargeable_operations"])
+        self.assertEqual(1, wo_r["same_value_groups"][0]["chargeable_operations"])
+
+    def test_charge_first_then_late_receipt_refunds_difference(self):
+        self._read("A-1")
+        effective = self.state["seq"]
+        stale = self._read("A-STALE")
+        res = handle(self.state, {"op": "reservation_create", "id": "RSV-A", "quote": "QTE-A",
+                                  "order": "WO-V", "settlement": "charge_first", "invoice": "INV-A",
+                                  "expected_receipts": ["RST-A"]})["reservation"]
+        charge = handle(self.state, {"op": "reservation_charge", "reservation": "RSV-A"})
+        self.assertEqual(200.0, charge["charged"])
+        self.assertEqual(200.0, charge["refund_reserve"]["balance"])
+        receipt = handle(self.state, {"op": "receipt_record", "id": "RST-A", "kind": "reset",
+                                      "scope": "backplane", "effective_seq": effective})
+        self.assertIn(stale["entry_id"], [r["entry_id"] for r in receipt["reversed_entries"]])
+        self.assertIn("RSV-A", receipt["billing_reconcile_due"])
+        rec = handle(self.state, {"op": "reservation_reconcile", "reservation": "RSV-A"})
+        self.assertEqual(100.0, rec["refunded"])
+        self.assertEqual(100.0, rec["refund_reserve"]["balance"])
+        # refund is real: customer got it back, counter cash decreased
+        self.assertEqual(400.0, rec["account_balance"])
+
+    def test_hold_waits_for_reconciled_receipts_and_shift_close(self):
+        self._read("H-1")
+        handle(self.state, {"op": "reservation_create", "id": "RSV-H", "quote": "QTE-A",
+                            "order": "WO-V", "settlement": "hold",
+                            "expected_receipts": ["RST-H"]})
+        handle(self.state, {"op": "reservation_reserve", "reservation": "RSV-H", "amount": 100})
+        with self.assertRaises(HandOffError) as ctx:
+            handle(self.state, {"op": "reservation_settle", "reservation": "RSV-H"})
+        self.assertEqual("receipts_not_reconciled", ctx.exception.code)
+        handle(self.state, {"op": "receipt_record", "id": "RST-H", "kind": "reset",
+                            "scope": "backplane"})
+        with self.assertRaises(HandOffError) as ctx:
+            handle(self.state, {"op": "reservation_settle", "reservation": "RSV-H"})
+        self.assertEqual("shift_not_closed", ctx.exception.code)
+        handle(self.state, {"op": "billing_close_shift"})
+        settled = handle(self.state, {"op": "reservation_settle", "reservation": "RSV-H"})
+        self.assertEqual(100.0, settled["charged"])
+        self.assertEqual("settled", settled["reservation"]["status"])
+
+    def test_hold_release_frees_unused_reservation_same_shift(self):
+        self._read("R-1")
+        handle(self.state, {"op": "reservation_create", "id": "RSV-R", "quote": "QTE-A",
+                            "order": "WO-V", "settlement": "hold"})
+        held = handle(self.state, {"op": "reservation_reserve", "reservation": "RSV-R", "amount": 200})
+        self.assertEqual(300.0, held["account_available"])
+        released = handle(self.state, {"op": "reservation_release", "reservation": "RSV-R"})
+        self.assertEqual(100.0, released["released"])
+        self.assertEqual(400.0, released["account_available"])
+
+    def test_unauthorized_payer_bill_is_payable_but_not_debitable(self):
+        self._read("U-1")
+        handle(self.state, {"op": "reservation_create", "id": "RSV-U", "quote": "QTE-B",
+                            "order": "WO-V", "settlement": "charge_first"})
+        bill = handle(self.state, {"op": "billing_bill", "reservation": "RSV-U"})
+        self.assertEqual(100.0, bill["payable_amount"])
+        self.assertFalse(bill["can_debit"])
+        with self.assertRaises(HandOffError) as ctx:
+            handle(self.state, {"op": "reservation_charge", "reservation": "RSV-U"})
+        self.assertEqual("payer_not_authorized", ctx.exception.code)
+        # still queryable and unchanged: nothing was debited
+        self.assertEqual(500.0, self.state["billing"]["accounts"]["ACCT-B"]["balance"])
+
+    def test_refund_reserve_cap_blocks_parking(self):
+        handle(self.state, {"op": "refund_reserve_configure", "cap": 100})
+        self._read("C-1")
+        self._read("C-2")
+        handle(self.state, {"op": "reservation_create", "id": "RSV-C", "quote": "QTE-A",
+                            "order": "WO-V", "settlement": "charge_first"})
+        with self.assertRaises(HandOffError) as ctx:
+            handle(self.state, {"op": "reservation_charge", "reservation": "RSV-C"})
+        self.assertEqual("refund_reserve_cap_exceeded", ctx.exception.code)
+        self.assertEqual(500.0, self.state["billing"]["accounts"]["ACCT-A"]["balance"])
+
+    def test_quarantined_reading_is_not_chargeable(self):
+        # Reconnect unconfirmed source: the read is quarantined, not metered.
+        handle(self.state, {"op": "remove", "interface": "J2"})
+        handle(self.state, {"op": "install", "interface": "J2", "component": "BLK-READ-2"})
+        handle(self.state, {"op": "witness", "interface": "J2", "capability": "read_sample"})
+        q = self._read("Q-NOT-CHARGEABLE")
+        self.assertEqual("quarantined", q["decision"])
+        met = handle(self.state, {"op": "metering_basis", "order": "WO-V"})["metering"]
+        self.assertEqual(0, met["completed_quantity"])
+
+
 class DemoTests(unittest.TestCase):
     def test_all_built_in_assertions(self):
         result = run_demo()

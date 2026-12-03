@@ -64,6 +64,20 @@ def new_state() -> JSONDict:
             "backup_component": None,
         },
         "counters": {"entry": 0, "quarantine": 0, "loss": 0, "buffer": 0},
+        # Counter billing side: one contract, synthetic accounts, quotes, collected
+        # receipts (联单), reservations and an independent capped refund reserve.
+        "billing": {
+            "contract": "counter_billing_v1",
+            "currency": "CREDIT",
+            "accounts": {},
+            "quotes": {},
+            "reservations": {},
+            "receipts": [],
+            "vouchers": [],
+            "refund_reserve": {"balance": 0, "cap": 1000},
+            "shift": {"closed": False, "closed_seq": None},
+            "counters": {"account": 0, "quote": 0, "reservation": 0, "receipt": 0, "voucher": 0},
+        },
     }
 
 
@@ -955,6 +969,13 @@ def cmd_receipt_record(state: JSONDict, args: JSONDict) -> JSONDict:
                 {"receipt": receipt["id"], "reversals": reversed_entries},
                 args.get("at"),
             )
+            from .billing import billing_on_reversal
+
+            billing_due = billing_on_reversal(state, reversed_entries)
+        else:
+            billing_due = []
+    else:
+        billing_due = []
 
     return {
         "receipt": receipt,
@@ -962,6 +983,7 @@ def cmd_receipt_record(state: JSONDict, args: JSONDict) -> JSONDict:
         "invalidated_ports": invalidated_ports,
         "reversed_entries": reversed_entries,
         "quarantined": quarantined,
+        "billing_reconcile_due": billing_due,
         "seq": ev["seq"],
     }
 
@@ -1178,6 +1200,13 @@ def cmd_show(state: JSONDict, args: JSONDict) -> JSONDict:
     return {"state": copy.deepcopy(state)}
 
 
+def _billing_commands() -> dict[str, Callable[[JSONDict, JSONDict], JSONDict]]:
+    # Imported lazily so core has no import cycle with the billing module.
+    from .billing import BILLING_COMMANDS
+
+    return dict(BILLING_COMMANDS)
+
+
 COMMANDS: dict[str, Callable[[JSONDict, JSONDict], JSONDict]] = {
     "reset": cmd_reset,
     "seed_demo": lambda s, a: seed_demo(s),
@@ -1222,7 +1251,7 @@ def handle(state: JSONDict, command: JSONDict) -> JSONDict:
     op = command.get("op") or command.get("command")
     if not op:
         raise HandOffError("missing_op", "command requires op")
-    handler = COMMANDS.get(op)
+    handler = COMMANDS.get(op) or _billing_commands().get(op)
     if handler is None:
         raise HandOffError("unknown_op", f"unknown operation {op}", {"known": sorted(COMMANDS)})
     args = dict(command)

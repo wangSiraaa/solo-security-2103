@@ -198,6 +198,110 @@ def _reset_scenario(checks: list[dict[str, Any]], steps: list[dict[str, Any]]) -
     return {"late_reversals": 1, "early_bad_postings_prevented": 1}
 
 
+def _billing_scenario(checks: list[dict[str, Any]], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Charge-first + hold settlement under the single counter_billing_v1 contract.
+
+    Reservation A charges off formal reads and refunds the difference in full to
+    the original account after a late reset receipt; reservation B holds credit,
+    then urgently releases its own unused reservation the same shift, and its
+    bill is payable-but-not-debitable because the quoting party lacks payer right.
+    """
+    state = new_state()
+    seed_demo(state)
+
+    e1 = handle(state, {"op": "input", "interface": "J2", "capability": "read_sample",
+                       "value": "SAME-001", "order": "WO-V", "fixture": "F1"})
+    e2 = handle(state, {"op": "input", "interface": "J2", "capability": "read_sample",
+                       "value": "SAME-002", "order": "WO-V", "fixture": "F1"})
+    _check(checks, "two accepted reads on WO-V", e1["decision"] == "formal" and e2["decision"] == "formal")
+
+    handle(state, {"op": "billing_account_open", "id": "ACCT-A", "owner": "customer-A", "balance": 500})
+    handle(state, {"op": "billing_account_open", "id": "ACCT-B", "owner": "customer-B", "balance": 500})
+    handle(state, {"op": "billing_quote_issue", "id": "QTE-A", "account": "ACCT-A",
+                   "unit_price": 100, "promised_refund_by": "2026-12-03T23:00:00+00:00"})
+    handle(state, {"op": "billing_quote_issue", "id": "QTE-B", "account": "ACCT-B",
+                   "unit_price": 100, "payer_authorized": False})
+
+    # Reservation A charges off current accepted formal readings (charge_first).
+    eff = state["seq"]
+    stale = handle(state, {"op": "input", "interface": "J2", "capability": "read_sample",
+                           "value": "SAME-004", "order": "WO-V", "fixture": "F1"})
+    resA = handle(state, {"op": "reservation_create", "id": "RSV-A", "quote": "QTE-A",
+                          "order": "WO-V", "settlement": "charge_first", "invoice": "INV-A",
+                          "expected_receipts": ["RST-A"]})
+    chargeA = handle(state, {"op": "reservation_charge", "reservation": "RSV-A"})
+    steps.append({"case": "charge_first charges accepted formal reads", "result": chargeA})
+    _check(checks, "charge_first debits 3 metered samples", chargeA["charged"] == 300.0, chargeA)
+    _check(checks, "reversible amount parked in refund reserve",
+           chargeA["refund_reserve"]["balance"] == 300.0, chargeA["refund_reserve"])
+
+    # Late reset receipt reverses the stale 4th reading -> metering drops.
+    receipt = handle(state, {"op": "receipt_record", "id": "RST-A", "kind": "reset",
+                             "scope": "backplane", "effective_seq": eff})
+    steps.append({"case": "late receipt reverses stale read", "result": receipt})
+    _check(checks, "late receipt reverses exactly the stale entry",
+           [r["entry_id"] for r in receipt["reversed_entries"]] == [stale["entry_id"]], receipt)
+    _check(checks, "reversal flags the affected reservation", "RSV-A" in receipt["billing_reconcile_due"], receipt)
+    metA = handle(state, {"op": "metering_basis", "reservation": "RSV-A"})
+    _check(checks, "effective completed quantity drops to 2", metA["completed_quantity"] == 2, metA)
+    recA = handle(state, {"op": "reservation_reconcile", "reservation": "RSV-A"})
+    steps.append({"case": "difference refunded to original account", "result": recA})
+    _check(checks, "only the difference is refunded", recA["refunded"] == 100.0, recA)
+    _check(checks, "refund reserve holds only the still-reversible amount",
+           recA["refund_reserve"]["balance"] == 200.0, recA["refund_reserve"])
+    _check(checks, "original account receives the real refund", recA["account_balance"] == 300.0, recA)
+
+    # WO-R reads the same displayed number via its own genuine operation.
+    handle(state, {"op": "pattern_unload", "fixture": "F1"})
+    handle(state, {"op": "fixture_load", "fixture": "F1", "pattern": "P-RELOAD", "locked": True})
+    handle(state, {"op": "witness", "interface": "J2", "capability": "read_sample"})
+    same = handle(state, {"op": "input", "interface": "J2", "capability": "read_sample",
+                          "value": "SAME-001", "order": "WO-R", "fixture": "F1"})
+    groups = handle(state, {"op": "metering_basis", "order": "WO-R"})["metering"]["same_value_groups"]
+    _check(checks, "same displayed number is a separate genuine operation on WO-R",
+           same["decision"] == "formal" and groups[0]["chargeable_operations"] == 1, groups)
+
+    # Reservation B holds credit, then urgently frees its own unused reservation.
+    resB = handle(state, {"op": "reservation_create", "id": "RSV-B", "quote": "QTE-B",
+                          "order": "WO-R", "settlement": "hold", "invoice": "INV-B"})
+    holdB = handle(state, {"op": "reservation_reserve", "reservation": "RSV-B", "amount": 200})
+    _check(checks, "hold parks 200 credit for one metered sample", holdB["held"] == 200.0, holdB)
+    _check(checks, "held credit is not free to spend", holdB["account_available"] == 300.0, holdB)
+    releaseB = handle(state, {"op": "reservation_release", "reservation": "RSV-B",
+                              "reason": "same shift liquidity need"})
+    steps.append({"case": "hold frees unused reserved credit same shift", "result": releaseB})
+    _check(checks, "unused reservation released", releaseB["released"] == 100.0, releaseB)
+    _check(checks, "released credit becomes available", releaseB["account_available"] == 400.0, releaseB)
+
+    # Bill queryable by invoice number; unauthorized payer cannot be debited.
+    billB = handle(state, {"op": "billing_bill", "reservation": "RSV-B"})
+    steps.append({"case": "payable but not debitable bill", "result": billB})
+    _check(checks, "bill is still payable and queryable", billB["payable_amount"] == 100.0, billB)
+    _check(checks, "unauthorized quoting party cannot debit", billB["can_debit"] is False, billB)
+    blocked = None
+    try:
+        handle(state, {"op": "reservation_settle", "reservation": "RSV-B", "force": True})
+    except HandOffError as exc:
+        blocked = {"code": exc.code}
+    _check(checks, "settle is blocked for unauthorized payer", blocked and blocked["code"] == "payer_not_authorized", blocked)
+
+    statement = handle(state, {"op": "billing_statement"})
+    steps.append({"case": "statement shows who was charged and what stays reserved", "result": statement})
+    _check(checks, "statement lists A's real charge", any(c["reservation"] == "RSV-A" and c["amount"] == 300.0
+                                                           for c in statement["charges"]), statement["charges"])
+    _check(checks, "statement lists A's real refund", any(r["reservation"] == "RSV-A" and r["amount"] == 100.0
+                                                           for r in statement["refunds"]), statement["refunds"])
+    _check(checks, "B's remaining credit is still occupied",
+           statement["occupied_credit"].get("RSV-B") == 100.0, statement["occupied_credit"])
+    return {
+        "A_charged": chargeA["charged"],
+        "A_refunded": recA["refunded"],
+        "A_metered_after": metA["completed_quantity"],
+        "B_released": releaseB["released"],
+        "B_occupied": statement["occupied_credit"].get("RSV-B"),
+    }
+
+
 def run_demo() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
@@ -206,6 +310,7 @@ def run_demo() -> dict[str, Any]:
         summaries.append({"provenance": _main_provenance_scenario(checks, steps)})
         summaries.append({"backup": _backup_scenario(checks, steps)})
         summaries.append({"reset": _reset_scenario(checks, steps)})
+        summaries.append({"billing": _billing_scenario(checks, steps)})
         passed = all(c["passed"] for c in checks)
     except Exception as exc:  # noqa: BLE001 - demo should report failure JSON
         return {"all_assertions_passed": False, "error": type(exc).__name__, "message": str(exc),

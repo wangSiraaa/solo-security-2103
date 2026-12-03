@@ -185,4 +185,61 @@ curl -s -X POST http://127.0.0.1:8765/api/dispatch \
 
 `component_register`、`seal_add`、`install`、`remove`、`witness`、`freeze`、`unfreeze`、`pattern_register`、`fixture_load`、`fixture_lock`、`pattern_unload`、`order_create`、`input`、`buffer_read`、`collect`、`bus_disconnect_original`、`bus_connect_backup`、`bus_switch_backup`、`backup_attach`、`backup_detach`、`handoff_create`、`receipt_record`、`attestation_add`、`claim`、`return_channel`、`advise`、`show`、`reset`。
 
+计费侧：`billing_account_open`、`billing_quote_issue`、`billing_quote_expire`、`reservation_create`、`metering_basis`、`reservation_reserve`、`reservation_release`、`reservation_charge`、`reservation_reconcile`、`reservation_settle`、`billing_bill`、`billing_statement`、`billing_close_shift`、`refund_reserve_configure`。
+
 所有状态变化都追加到 `audit`，完整状态可经 `show` 或 `GET /api/state` 导出。
+
+## 临柜计费服务（单一收费合同 `counter_billing_v1`）
+
+计量与收费是**同一份证据链上的两层**：计费服务只读取 `input` / `receipt_record` 已经裁决出的结果，不另造读样。它回答“读样被迟来重置回执冲回以后，账房哪笔钱该退”。
+
+### 计量岗：可复核的已做量与截止依据
+
+`metering_basis` 对一个预约或工单给出：
+
+- `completed_quantity`：**未被冲正**的正式读样操作数（`formal` / `formal_claim`；`reversed` 不算）；
+- `per_operation`：逐条操作、夹具、纸样、到达时是否锁住；
+- `same_value_groups`：同一显示样号被拆成若干记录时，分列 `visible_records` 与 `chargeable_operations`——**两条显示同号只有在各自真有对应作业时才可收费**；
+- `reversal_history` 与 `cutoff`（计量截止序、已核对/待核对的应到回执）。
+
+### 收费柜：报价、联单、退款承诺与独立备付
+
+- `billing_quote_issue`：客户报价，含单价、`promised_refund_by`（承诺的最晚退款时间）、`payer_authorized`（报价方是否有权付款）；
+- `billing_account_open`：合成客户账额；
+- 真实划账：每次实扣把客户账 `balance` 划入 `COUNTER-CASH`，每次退款划回原账号，每次预留只动 `reserved`；每一种都出具 `vouchers` 账据。
+- `refund_reserve_configure`：独立退款备付额及其上限 `cap`。
+
+### 两种结算时机，一种合同
+
+| `settlement` | 含义 | 回执各照实际款项写 |
+|---|---|---|
+| `charge_first` | 凭本期已收正式读样先实扣，仍可能被冲正的金额留在退款备付 | 迟来冲正 → `reservation_reconcile` 按原联**退差额**回原账号，并释放备付 |
+| `hold` | 结班前一直按预约保留额度，待应到回执核齐再实扣 | 较早出结果也要等；核齐 + 结班 → `reservation_settle` 按最终已做量扣款并**解掉未用预留**；紧急可 `reservation_release` 释放自家未用预留 |
+
+- `billing_close_shift` 标记本班计量结清；`hold` 结算要求“应到回执已核齐 + 本班已结清”（或显式 `force`）。
+- 退款从退款备付里出；备付有 `cap`，超限拒绝（`refund_reserve_cap_exceeded`）。
+- 账单 `billing_bill` 可按**预约号/联单号**查询：`payable_amount` 始终可查，但 `payer_authorized=false` 的报价 `can_debit=false`，`reservation_charge` / `reservation_settle` 会以 `payer_not_authorized` 拒绝，**付额可查却不能从该人账上扣**。
+- 冲正时 `receipt_record` 返回 `billing_reconcile_due`，只标记录、不擅动款项；钱由 `reservation_reconcile` / `reservation_settle` 照实际差额办理。
+
+```bash
+STATE=/tmp/bill.json
+./handoff --state "$STATE" seed
+./handoff --state "$STATE" call --op input --interface J2 --capability read_sample \
+  --value SAME-001 --order WO-V --fixture F1
+
+./handoff --state "$STATE" call --op billing_account_open --id ACCT-A --balance 500
+./handoff --state "$STATE" call --op billing_quote_issue --id QTE-A --account ACCT-A \
+  --unit-price 100 --promised-refund-by '2026-12-03T23:00:00+00:00'
+./handoff --state "$STATE" call --op reservation_create --id RSV-A --quote QTE-A \
+  --order WO-V --settlement charge_first --invoice INV-A
+./handoff --state "$STATE" call --op reservation_charge --reservation RSV-A
+
+# 迟来重置回执冲正该读样 → 费用随有效读样减少
+./handoff --state "$STATE" call --op receipt_record --id RST-A --kind reset \
+  --scope backplane --effective-seq <重置点序>
+./handoff --state "$STATE" call --op reservation_reconcile --reservation RSV-A  # 退差额回原账号
+./handoff --state "$STATE" bill RSV-A          # 凭原预约号查实款
+./handoff --state "$STATE" statement           # 谁何时被实扣、哪笔额度尚占用
+```
+
+`metering_basis`、`billing_bill`、`billing_statement` 均可用同一 `input`/`receipt_record` 产生的读样与重置回执复算；老工单仍可按原号 `order WO-V` 调出。

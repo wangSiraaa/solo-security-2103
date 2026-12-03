@@ -95,6 +95,13 @@ def build_parser() -> argparse.ArgumentParser:
         ("--pattern", "pattern"), ("--board", "board"), ("--buffer", "buffer"),
         ("--handoff", "handoff"), ("--from-path", "from_path"), ("--note", "note"),
         ("--effective-seq", "effective_seq"),
+        # Billing counter
+        ("--account", "account"), ("--owner", "owner"), ("--balance", "balance"),
+        ("--quote", "quote"), ("--unit-price", "unit_price"),
+        ("--settlement", "settlement"), ("--expected-receipts", "expected_receipts"),
+        ("--promised-refund-by", "promised_refund_by"), ("--invoice", "invoice"),
+        ("--reservation", "reservation"), ("--amount", "amount"),
+        ("--pay-from", "pay_from"), ("--cap", "cap"),
     ]:
         call.add_argument(flag, dest=dest)
     for flag, dest in [
@@ -103,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("--force", "force"), ("--replace", "replace"), ("--fail", "fail"),
     ]:
         call.add_argument(flag, dest=dest, action="store_true", default=None)
+    for flag, dest in [
+        ("--payer-authorized", "payer_authorized"), ("--valid", "valid"),
+    ]:
+        # kind=bool lets both bare `--valid` and `--valid=false` parse.
+        call.add_argument(flag, dest=dest, nargs="?", const=True, default=None, type=_parse_scalar)
 
     sub.add_parser("seed", parents=[common], help="reset and seed the three-block/two-pattern bench")
     sub.add_parser("show", parents=[common], help="show full persisted state")
@@ -118,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
 
     sub.add_parser("demo", parents=[common], help="run the built-in acceptance scenario and assertions")
+
+    bill = sub.add_parser("bill", parents=[common], help="show one reservation's bill by invoice/reservation number")
+    bill.add_argument("reservation")
+
+    statement = sub.add_parser("statement", parents=[common], help="show the counter billing statement")
     return parser
 
 
@@ -150,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
         command = {"op": "show"}
     elif args.command == "quarantine":
         command = {"op": "show"}
+    elif args.command == "bill":
+        command = {"op": "billing_bill", "reservation": args.reservation}
+    elif args.command == "statement":
+        command = {"op": "billing_statement"}
     else:
         command = {}
         if args.stdin:
